@@ -331,13 +331,20 @@ pub struct RabitQuantizationStorage {
     add_factors: Float32Array,
     scale_factors: Float32Array,
     ex_codes: Option<FixedSizeListArray>,
+    packed_ex_codes: Option<FixedSizeListArray>,
     ex_add_factors: Option<Float32Array>,
     ex_scale_factors: Option<Float32Array>,
 }
 
 impl DeepSizeOf for RabitQuantizationStorage {
     fn deep_size_of_children(&self, context: &mut deepsize::Context) -> usize {
-        self.metadata.deep_size_of_children(context) + self.batch.get_array_memory_size()
+        self.metadata.deep_size_of_children(context)
+            + self.batch.get_array_memory_size()
+            + self
+                .packed_ex_codes
+                .as_ref()
+                .map(|codes| codes.get_array_memory_size())
+                .unwrap_or_default()
     }
 }
 
@@ -388,6 +395,10 @@ impl RabitQuantizationStorage {
             .ex_codes
             .as_ref()
             .map(|codes| codes.values().as_primitive::<UInt8Type>().values().as_ref());
+        let packed_ex_codes = self
+            .packed_ex_codes
+            .as_ref()
+            .map(|codes| codes.values().as_primitive::<UInt8Type>().values().as_ref());
         RabitDistCalculator::new(
             dim,
             self.metadata.num_bits,
@@ -405,6 +416,7 @@ impl RabitQuantizationStorage {
             self.ex_scale_factors
                 .as_ref()
                 .map(|factors| factors.values().as_ref()),
+            packed_ex_codes,
             query_factor,
         )
     }
@@ -588,6 +600,7 @@ pub struct RabitDistCalculator<'a> {
     scale_factors: &'a [f32],
     ex_add_factors: Option<&'a [f32]>,
     ex_scale_factors: Option<&'a [f32]>,
+    packed_ex_codes: Option<&'a [u8]>,
     query_factor: f32,
 
     sum_q: f32,
@@ -609,6 +622,7 @@ impl<'a> RabitDistCalculator<'a> {
         scale_factors: &'a [f32],
         ex_add_factors: Option<&'a [f32]>,
         ex_scale_factors: Option<&'a [f32]>,
+        packed_ex_codes: Option<&'a [u8]>,
         query_factor: f32,
     ) -> Self {
         Self {
@@ -623,10 +637,157 @@ impl<'a> RabitDistCalculator<'a> {
             scale_factors,
             ex_add_factors,
             ex_scale_factors,
+            packed_ex_codes,
             query_factor,
             sqrt_d: (dim as f32 * num_bits as f32).sqrt(),
             sum_q,
         }
+    }
+
+    #[allow(clippy::uninit_vec)]
+    fn binary_distances_with_scratch(
+        &self,
+        n: usize,
+        code_len: usize,
+        dists: &mut Vec<f32>,
+        quantized_dists: &mut Vec<u16>,
+        quantized_dists_table: &mut Vec<u8>,
+    ) -> usize {
+        let (qmin, qmax) = quantize_dist_table_into(&self.dist_table, quantized_dists_table);
+        let remainder = n % BATCH_SIZE;
+        let simd_len = n - remainder;
+        quantized_dists.clear();
+        quantized_dists.reserve(simd_len);
+        // SAFETY: sum_4bit_dist_table overwrites each element in the SIMD batch range.
+        unsafe {
+            quantized_dists.set_len(simd_len);
+        }
+        simd::dist_table::sum_4bit_dist_table(
+            simd_len,
+            code_len,
+            self.codes,
+            quantized_dists_table,
+            quantized_dists,
+        );
+
+        let range = (qmax - qmin) / 255.0;
+        let num_tables = quantized_dists_table.len() / SEGMENT_NUM_CODES;
+        let sum_min = num_tables as f32 * qmin;
+        dists.clear();
+        dists.reserve(n);
+        // SAFETY: the SIMD section below writes [0, simd_len), and the
+        // remainder section writes [simd_len, n).
+        unsafe {
+            dists.set_len(n);
+        }
+        let (simd_dists, remainder_dists) = dists.split_at_mut(simd_len);
+        simd_dists
+            .iter_mut()
+            .zip(quantized_dists.iter())
+            .for_each(|(dist, q_dist)| {
+                *dist = (*q_dist as f32) * range + sum_min;
+            });
+
+        remainder_dists
+            .iter_mut()
+            .enumerate()
+            .for_each(|(id, dist)| {
+                *dist = compute_single_rq_distance(
+                    self.codes,
+                    simd_len + id,
+                    n,
+                    code_len,
+                    &self.dist_table,
+                );
+            });
+        simd_len
+    }
+
+    #[allow(clippy::uninit_vec)]
+    fn apply_raw_query_multi_bit_distances(
+        &self,
+        simd_len: usize,
+        dists: &mut [f32],
+        quantized_dists: &mut Vec<u16>,
+        quantized_dists_table: &mut Vec<u8>,
+    ) {
+        let ex_bits = self.num_bits - 1;
+        let ex_codes = self
+            .ex_codes
+            .expect("raw-query multi-bit RQ requires ex codes");
+        let ex_add_factors = self
+            .ex_add_factors
+            .expect("raw-query multi-bit RQ requires ex add factors");
+        let ex_scale_factors = self
+            .ex_scale_factors
+            .expect("raw-query multi-bit RQ requires ex scale factors");
+        let ex_code_len =
+            rabit_ex_code_bytes(self.dim, ex_bits).expect("RabitQ num_bits should be validated");
+        let code_scale = (1u32 << ex_bits) as f32;
+        let code_bias = -(code_scale - 0.5);
+
+        let fastscan_len = if simd_len > 0 && matches!(ex_bits, 4 | 8) {
+            self.packed_ex_codes
+                .map(|packed_ex_codes| {
+                    let fastscan_len = simd_len;
+                    let (qmin, qmax, quantization_max) = quantize_ex_fastscan_dist_table_into(
+                        self.dim,
+                        ex_bits,
+                        &self.ex_dist_table,
+                        quantized_dists_table,
+                    );
+                    quantized_dists.clear();
+                    quantized_dists.reserve(fastscan_len);
+                    // SAFETY: sum_4bit_dist_table overwrites each element in the SIMD batch range.
+                    unsafe {
+                        quantized_dists.set_len(fastscan_len);
+                    }
+                    simd::dist_table::sum_4bit_dist_table(
+                        fastscan_len,
+                        ex_code_len,
+                        packed_ex_codes,
+                        quantized_dists_table,
+                        quantized_dists,
+                    );
+
+                    let range = (qmax - qmin) / quantization_max;
+                    let num_tables = quantized_dists_table.len() / SEGMENT_NUM_CODES;
+                    let sum_min = num_tables as f32 * qmin;
+                    dists
+                        .iter_mut()
+                        .take(fastscan_len)
+                        .zip(quantized_dists.iter())
+                        .enumerate()
+                        .for_each(|(id, (dist, q_ex_dist))| {
+                            let ex_dist = (*q_ex_dist as f32) * range + sum_min;
+                            let full_dot = code_scale * *dist + ex_dist + code_bias * self.sum_q;
+                            *dist = full_dot * ex_scale_factors[id]
+                                + ex_add_factors[id]
+                                + self.query_factor;
+                        });
+                    fastscan_len
+                })
+                .unwrap_or_default()
+        } else {
+            0
+        };
+
+        dists
+            .iter_mut()
+            .enumerate()
+            .skip(fastscan_len)
+            .for_each(|(id, dist)| {
+                let ex_dist = compute_single_rq_ex_distance(
+                    ex_codes,
+                    id,
+                    ex_code_len,
+                    ex_bits,
+                    self.dim,
+                    &self.ex_dist_table,
+                );
+                let full_dot = code_scale * *dist + ex_dist + code_bias * self.sum_q;
+                *dist = full_dot * ex_scale_factors[id] + ex_add_factors[id] + self.query_factor;
+            });
     }
 }
 
@@ -744,15 +905,76 @@ fn quantize_dist_table_into(dist_table: &[f32], quantized_dist_table: &mut Vec<u
 #[inline]
 fn packed_ex_code_value(row_codes: &[u8], dim_idx: usize, ex_bits: u8) -> u8 {
     debug_assert!(ex_bits > 0);
-    let mut value = 0u8;
     let bit_offset = dim_idx * ex_bits as usize;
-    for bit_idx in 0..ex_bits as usize {
-        let src_bit = bit_offset + bit_idx;
-        if (row_codes[src_bit / u8::BITS as usize] >> (src_bit % u8::BITS as usize)) & 1 != 0 {
-            value |= 1u8 << bit_idx;
+    let byte_idx = bit_offset / u8::BITS as usize;
+    let bit_shift = bit_offset % u8::BITS as usize;
+    let bits = row_codes[byte_idx] as u16
+        | row_codes
+            .get(byte_idx + 1)
+            .map(|byte| (*byte as u16) << u8::BITS)
+            .unwrap_or_default();
+    let mask = (1u16 << ex_bits) - 1;
+    ((bits >> bit_shift) & mask) as u8
+}
+
+fn quantize_ex_fastscan_dist_table_into(
+    dim: usize,
+    ex_bits: u8,
+    ex_dist_table: &[f32],
+    quantized_dist_table: &mut Vec<u8>,
+) -> (f32, f32, f32) {
+    debug_assert!(matches!(ex_bits, 4 | 8));
+
+    let entries_per_dim = 1usize << ex_bits;
+    debug_assert_eq!(ex_dist_table.len(), dim * entries_per_dim);
+    let num_split_tables = if ex_bits == 4 { dim } else { dim * 2 };
+    let quantization_max = (u16::MAX as usize / num_split_tables)
+        .min(u8::MAX as usize)
+        .max(1) as f32;
+
+    let mut qmin = f32::INFINITY;
+    let mut qmax = f32::NEG_INFINITY;
+    for table in ex_dist_table.chunks_exact(entries_per_dim) {
+        if ex_bits == 4 {
+            for &value in table {
+                qmin = qmin.min(value);
+                qmax = qmax.max(value);
+            }
+        } else {
+            for (code, &low_value) in table.iter().take(SEGMENT_NUM_CODES).enumerate() {
+                qmin = qmin.min(low_value);
+                qmax = qmax.max(low_value);
+                qmin = qmin.min(table[code << SEGMENT_LENGTH]);
+                qmax = qmax.max(table[code << SEGMENT_LENGTH]);
+            }
         }
     }
-    value
+
+    quantized_dist_table.clear();
+    quantized_dist_table.reserve(num_split_tables * SEGMENT_NUM_CODES);
+    if qmin == qmax {
+        quantized_dist_table.resize(num_split_tables * SEGMENT_NUM_CODES, 0);
+        return (qmin, qmax, quantization_max);
+    }
+
+    let factor = quantization_max / (qmax - qmin);
+    for table in ex_dist_table.chunks_exact(entries_per_dim) {
+        if ex_bits == 4 {
+            for &value in table {
+                quantized_dist_table.push(((value - qmin) * factor).round() as u8);
+            }
+        } else {
+            for &value in table.iter().take(SEGMENT_NUM_CODES) {
+                quantized_dist_table.push(((value - qmin) * factor).round() as u8);
+            }
+            for code in 0..SEGMENT_NUM_CODES {
+                quantized_dist_table
+                    .push(((table[code << SEGMENT_LENGTH] - qmin) * factor).round() as u8);
+            }
+        }
+    }
+
+    (qmin, qmax, quantization_max)
 }
 
 #[inline]
@@ -775,6 +997,17 @@ fn compute_single_rq_ex_distance(
             ex_dist_table[dim_idx * entries_per_dim + code]
         })
         .sum()
+}
+
+fn maybe_pack_ex_codes(
+    ex_codes: Option<&FixedSizeListArray>,
+    ex_bits: u8,
+) -> Option<FixedSizeListArray> {
+    if matches!(ex_bits, 4 | 8) {
+        ex_codes.map(pack_codes)
+    } else {
+        None
+    }
 }
 
 impl DistCalculator for RabitDistCalculator<'_> {
@@ -858,72 +1091,40 @@ impl DistCalculator for RabitDistCalculator<'_> {
             return;
         }
 
+        let simd_len = self.binary_distances_with_scratch(
+            n,
+            code_len,
+            dists,
+            quantized_dists,
+            quantized_dists_table,
+        );
+
         if self.query_estimator == RabitQueryEstimator::RawQuery && self.num_bits > 1 {
-            dists.clear();
-            dists.reserve(n);
-            for id in 0..n {
-                dists.push(self.distance(id as u32));
-            }
-            quantized_dists.clear();
-            quantized_dists_table.clear();
+            self.apply_raw_query_multi_bit_distances(
+                simd_len,
+                dists,
+                quantized_dists,
+                quantized_dists_table,
+            );
             return;
         }
 
-        let (qmin, qmax) = quantize_dist_table_into(&self.dist_table, quantized_dists_table);
-        let remainder = n % BATCH_SIZE;
-        let simd_len = n - remainder;
-        quantized_dists.clear();
-        quantized_dists.reserve(simd_len);
-        // SAFETY: sum_4bit_dist_table overwrites each element in the SIMD batch range.
-        unsafe {
-            quantized_dists.set_len(simd_len);
-        }
-        simd::dist_table::sum_4bit_dist_table(
-            simd_len,
-            code_len,
-            self.codes,
-            quantized_dists_table,
-            quantized_dists,
-        );
-
-        let range = (qmax - qmin) / 255.0;
-        let num_tables = quantized_dists_table.len() / 16;
-        let sum_min = num_tables as f32 * qmin;
-        dists.clear();
-        dists.reserve(n);
-        // SAFETY: the SIMD section below writes [0, simd_len), and the
-        // remainder section writes [simd_len, n).
-        unsafe {
-            dists.set_len(n);
-        }
-        let (simd_dists, remainder_dists) = dists.split_at_mut(simd_len);
-        simd_dists
-            .iter_mut()
-            .zip(quantized_dists.iter())
-            .enumerate()
-            .for_each(|(id, (dist, q_dist))| {
-                let dist_vq = (*q_dist as f32) * range + sum_min;
-                *dist = match self.query_estimator {
-                    RabitQueryEstimator::ResidualQuery => {
-                        let dist_vq_qr = (2.0 * dist_vq - self.sum_q) / self.sqrt_d;
-                        dist_vq_qr * self.scale_factors[id]
-                            + self.add_factors[id]
-                            + self.query_factor
-                    }
-                    RabitQueryEstimator::RawQuery => {
-                        let binary_dot = dist_vq - 0.5 * self.sum_q;
-                        binary_dot * self.scale_factors[id]
-                            + self.add_factors[id]
-                            + self.query_factor
-                    }
-                };
-            });
-
-        remainder_dists
+        dists
             .iter_mut()
             .enumerate()
-            .for_each(|(id, dist)| {
-                *dist = self.distance((simd_len + id) as u32);
+            .for_each(|(id, dist)| match self.query_estimator {
+                RabitQueryEstimator::ResidualQuery => {
+                    let dist_vq_qr = (2.0 * *dist - self.sum_q) / self.sqrt_d;
+                    *dist = dist_vq_qr * self.scale_factors[id]
+                        + self.add_factors[id]
+                        + self.query_factor;
+                }
+                RabitQueryEstimator::RawQuery => {
+                    let binary_dot = *dist - 0.5 * self.sum_q;
+                    *dist = binary_dot * self.scale_factors[id]
+                        + self.add_factors[id]
+                        + self.query_factor;
+                }
             });
     }
 }
@@ -1336,6 +1537,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
 
         let mut metadata = metadata.clone();
         metadata.packed = true;
+        let packed_ex_codes = maybe_pack_ex_codes(ex_codes.as_ref(), ex_bits);
 
         Ok(Self {
             metadata,
@@ -1346,6 +1548,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             add_factors,
             scale_factors,
             ex_codes,
+            packed_ex_codes,
             ex_add_factors,
             ex_scale_factors,
         })
@@ -1416,6 +1619,8 @@ impl QuantizerStorage for RabitQuantizationStorage {
         let ex_codes = batch
             .column_by_name(RABIT_EX_CODE_COLUMN)
             .map(|codes| codes.as_fixed_size_list().clone());
+        let packed_ex_codes =
+            maybe_pack_ex_codes(ex_codes.as_ref(), rabit_ex_bits(self.metadata.num_bits)?);
         let ex_add_factors = batch
             .column_by_name(EX_ADD_FACTORS_COLUMN)
             .map(|factors| factors.as_primitive::<Float32Type>().clone());
@@ -1431,6 +1636,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             add_factors,
             scale_factors,
             ex_codes,
+            packed_ex_codes,
             ex_add_factors,
             ex_scale_factors,
             row_ids: new_row_ids,
@@ -1920,6 +2126,88 @@ mod tests {
         let mut u8_scratch = Vec::new();
         calc.distance_all_with_scratch(0, &mut distances, &mut u16_scratch, &mut u8_scratch);
         assert_eq!(distances, vec![104.0, 22.0]);
+    }
+
+    #[test]
+    fn test_raw_query_multi_bit_distance_all_uses_fastscan_for_8bit_ex_codes() {
+        let code_dim = 8usize;
+        let num_rows = BATCH_SIZE + 1;
+        let identity = Float32Array::from_iter_values(
+            (0..code_dim)
+                .flat_map(|row| (0..code_dim).map(move |col| if row == col { 1.0 } else { 0.0 })),
+        );
+        let rotate_mat =
+            FixedSizeListArray::try_new_from_values(identity, code_dim as i32).unwrap();
+        let metadata = RabitQuantizationMetadata {
+            rotate_mat: Some(rotate_mat),
+            rotate_mat_position: None,
+            fast_rotation_signs: None,
+            rotation_type: RQRotationType::Matrix,
+            code_dim: code_dim as u32,
+            num_bits: 9,
+            packed: false,
+            query_estimator: RabitQueryEstimator::RawQuery,
+        };
+        let codes = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from_iter_values((0..num_rows).map(|idx| (idx * 13) as u8)),
+            1,
+        )
+        .unwrap();
+        let ex_codes = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from_iter_values(
+                (0..num_rows * code_dim).map(|idx| (idx * 37 % 251) as u8),
+            ),
+            code_dim as i32,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from_iter_values(0..num_rows as u64)) as ArrayRef,
+            ),
+            (RABIT_CODE_COLUMN, Arc::new(codes) as ArrayRef),
+            (
+                ADD_FACTORS_COLUMN,
+                Arc::new(Float32Array::from(vec![0.0; num_rows])) as ArrayRef,
+            ),
+            (
+                SCALE_FACTORS_COLUMN,
+                Arc::new(Float32Array::from(vec![1.0; num_rows])) as ArrayRef,
+            ),
+            (RABIT_EX_CODE_COLUMN, Arc::new(ex_codes) as ArrayRef),
+            (
+                EX_ADD_FACTORS_COLUMN,
+                Arc::new(Float32Array::from(vec![0.0; num_rows])) as ArrayRef,
+            ),
+            (
+                EX_SCALE_FACTORS_COLUMN,
+                Arc::new(Float32Array::from(vec![1.0; num_rows])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let storage =
+            RabitQuantizationStorage::try_from_batch(batch, &metadata, DistanceType::L2, None)
+                .unwrap();
+        assert!(storage.packed_ex_codes.is_some());
+
+        let query = Arc::new(Float32Array::from(vec![1.0; code_dim])) as ArrayRef;
+        let calc = storage.dist_calculator(query, 0.0);
+        let mut distances = Vec::new();
+        let mut u16_scratch = Vec::new();
+        let mut u8_scratch = Vec::new();
+        calc.distance_all_with_scratch(0, &mut distances, &mut u16_scratch, &mut u8_scratch);
+
+        assert_eq!(distances.len(), num_rows);
+        assert_eq!(u16_scratch.len(), BATCH_SIZE);
+        assert_eq!(u8_scratch.len(), code_dim * 2 * SEGMENT_NUM_CODES);
+        for (id, distance) in distances.iter().take(BATCH_SIZE).enumerate() {
+            let exact = calc.distance(id as u32);
+            assert!(
+                (*distance - exact).abs() < 10.0,
+                "distance_all fastscan mismatch for id {id}: actual={distance}, exact={exact}"
+            );
+        }
+        assert_eq!(distances[BATCH_SIZE], calc.distance(BATCH_SIZE as u32));
     }
 
     #[test]
